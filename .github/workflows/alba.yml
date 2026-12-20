@@ -1,0 +1,165 @@
+name: Alba hotel check
+
+on:
+  schedule:
+    - cron: '11,41 * * * *'
+  workflow_dispatch:
+    inputs:
+      test:
+        description: 'Прислать тестовое уведомление'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: alba
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install browser
+        if: ${{ !inputs.test }}
+        run: |
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Check hotel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEST: ${{ inputs.test }}
+        shell: python
+        run: |
+          import json, os, re, sys, urllib.parse, urllib.request
+
+          # ---- настройки ----
+          ARRIVAL_DAY, DEPARTURE_DAY = 4, 5
+          MONTH, YEAR = 'helmikuu', 2027        # финский месяц, как на сайте
+          ADULTS = 1
+          # -------------------
+
+          EXPECTED = f'{ARRIVAL_DAY:02d}.02.{YEAR} - {DEPARTURE_DAY:02d}.02.{YEAR}'
+          TITLE = f'Alba: номер {ARRIVAL_DAY}-{DEPARTURE_DAY} февраля {YEAR}'
+          MARK = re.compile(r'<!--state:(.*?)-->', re.S)
+          REPO = os.environ['GITHUB_REPOSITORY']
+          OWNER = os.environ['GITHUB_REPOSITORY_OWNER']
+          BOOK_URL = 'https://book.hotellialba.fi/home'
+
+          def gh(path, data=None, method=None):
+              req = urllib.request.Request(f'https://api.github.com/repos/{REPO}{path}', method=method,
+                  data=None if data is None else json.dumps(data).encode(),
+                  headers={'Accept': 'application/json', 'User-Agent': 'alba-check',
+                           'Authorization': 'Bearer ' + os.environ['GH_TOKEN']})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.load(r)
+
+          def find_issue():
+              q = urllib.parse.urlencode({'state': 'all', 'creator': 'github-actions[bot]', 'per_page': 100})
+              return next((i for i in gh('/issues?' + q) if i['title'] == TITLE), None)
+
+          def body_for(available):
+              return f'Служебная задача: уведомления приходят комментариями.\n<!--state:{json.dumps({"available": available})}-->'
+
+          def notify(issue, text, available):
+              if issue is None:
+                  issue = gh('/issues', {'title': TITLE, 'body': body_for(available)})
+              gh(f"/issues/{issue['number']}/comments", {'body': f'@{OWNER}\n\n{text}'})
+              return issue
+
+          def was_available(issue):
+              m = MARK.search(issue['body'] or '') if issue else None
+              return bool(m and json.loads(m.group(1)).get('available'))
+
+          def set_state(issue, available):
+              if issue and was_available(issue) != available:
+                  gh(f"/issues/{issue['number']}", {'body': body_for(available)}, 'PATCH')
+
+          def search(page):
+              page.goto(BOOK_URL, wait_until='networkidle', timeout=60000)
+              try:
+                  page.get_by_role('button', name='Hylkää kaikki').click(timeout=5000)
+              except Exception:
+                  pass
+              page.wait_for_selector('#templatedisplay', timeout=30000)
+              value = page.evaluate("""async ([d1, d2, month, year]) => {
+                  const sleep = ms => new Promise(r => setTimeout(r, ms));
+                  const q = s => [...document.querySelectorAll(s)];
+                  document.getElementById('templatedisplay').click(); await sleep(800);
+                  const re = new RegExp(month + '\\\\s*' + year, 'i');
+                  const grp = () => q('.p-datepicker-calendar').find(x => re.test(x.querySelector('.p-datepicker-title').innerText));
+                  for (let i = 0; i < 24 && !grp(); i++) { document.querySelector('.p-datepicker-next').click(); await sleep(300); }
+                  if (!grp()) throw new Error('month not found');
+                  const day = n => [...grp().querySelectorAll('td:not(.p-datepicker-other-month) .p-datepicker-day')]
+                      .find(e => e.innerText.trim().split('\\n')[0] == String(n));
+                  day(d1).click(); await sleep(400); day(d2).click(); await sleep(600);
+                  return document.getElementById('templatedisplay').value;
+              }""", [ARRIVAL_DAY, DEPARTURE_DAY, MONTH, YEAR])
+              if value != EXPECTED:
+                  raise RuntimeError(f'даты выбраны неверно: {value!r}')
+              adults = page.evaluate("""async (target) => {
+                  const sleep = ms => new Promise(r => setTimeout(r, ms));
+                  const btn = t => [...document.querySelectorAll('button')].filter(b => b.innerText.trim() === t);
+                  const opener = btn('keyboard_arrow_down')[0]; if (opener) { opener.click(); await sleep(600); }
+                  const field = () => document.querySelectorAll('input[type=text]')[1];
+                  for (let i = 0; i < 6 && +field().value > target; i++) { btn('remove')[0].click(); await sleep(300); }
+                  const v = field().value;
+                  btn('Valitse')[0].click(); await sleep(500);
+                  return v;
+              }""", ADULTS)
+              if str(adults) != str(ADULTS):
+                  raise RuntimeError(f'число гостей: {adults!r}')
+              page.get_by_role('button', name=re.compile('Hae')).click()
+              page.wait_for_function(
+                  "document.body.innerText.includes('ei löytynyt') || /€\\/yö/.test(document.body.innerText)",
+                  timeout=45000)
+              text = page.evaluate('document.body.innerText')
+              if 'ei löytynyt' in text:
+                  return None
+              prices = [float(p.replace(',', '.')) for p in re.findall(r'(\d+(?:,\d+)?)\s*€/yö', text)]
+              return {'count': len(prices), 'from': min(prices)}
+
+          if os.environ.get('TEST') == 'true':
+              issue = find_issue()
+              notify(issue, 'Тест: уведомления работают.', was_available(issue))
+              raise SystemExit
+
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              page = browser.new_context(locale='fi-FI', timezone_id='Europe/Helsinki').new_page()
+              try:
+                  found = search(page)
+              except Exception:
+                  page.screenshot(path='fail.png', full_page=True)
+                  raise
+              finally:
+                  browser.close()
+
+          issue = find_issue()
+          if found is None:
+              print('Номеров нет')
+              set_state(issue, False)
+          else:
+              print('Есть номера:', found)
+              if not was_available(issue):
+                  issue = notify(issue,
+                      f'Освободился номер на {ARRIVAL_DAY}–{DEPARTURE_DAY} февраля {YEAR}! '
+                      f'Вариантов: {found["count"]}, от {found["from"]:g} €/ночь.\n\n'
+                      f'[Забронировать]({BOOK_URL}) — выберите даты и нажмите «Hae».', True)
+              set_state(issue, True)
+
+      - name: Save screenshot on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fail
+          path: fail.png
+          if-no-files-found: ignore
